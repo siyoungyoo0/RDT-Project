@@ -26,7 +26,25 @@ class Sender:
     thread you start in start() owns the socket, receives acknowledgements and
     runs the retransmission timers. They share the window, so decide which lock
     protects which variable and write it down here -- you will be asked.
+
+    Locks:
+      buf.cv     - the buffer's Condition. Protects slots, base, next, limit,
+                   closed. We only touch those through RdtBuffer methods
+                   (plus getBaseNext, which just reads them).
+      self.lock  - protects deadline, rcvWin, failed, timeouts.
+                   Never held during a socket call or putNext/getNext.
+      nextIndex  - only used by the app thread, so no lock needed.
+    If we need both locks we always take self.lock first, then buf.cv.
+
+    Timer (GBN, one timer for the whole window):
+      - send() starts it if it isn't running
+      - an ACK that moves base restarts it, or stops it if nothing is left
+      - on timeout: resend everything in [base, next) and restart it
+      - duplicate ACKs don't touch it
     """
+
+    # give up after this many timeouts in a row with no progress (~4.5 s)
+    MAX_TIMEOUTS = 30
 
     def __init__(self, sock, channelAddr, protocol):
         """Set up the window and the timers.
@@ -62,7 +80,24 @@ class Sender:
         Cancelling a timer is then an assignment. The value is config.RTO_INIT
         and it does not change; measuring the path is the bonus.
         """
-        raise NotImplementedError
+        # SR is task 5 -- raising here makes checkSetup show it as "pending"
+        if protocol != "gbn":
+            raise NotImplementedError("sr not done yet (task 5)")
+
+        self.sock = sock
+        self.channelAddr = channelAddr
+        self.protocol = protocol
+
+        self.buf = RdtBuffer(config.WINDOW)  # TODO task 5: checkWindow(protocol)
+
+        self.lock = threading.Lock()
+        self.deadline = None         # None = timer not running
+        self.rcvWin = config.WINDOW  # TODO task 3: read from ACKs
+        self.failed = None
+        self.timeouts = 0
+
+        self.nextIndex = 0  # index of the next new segment (not wrapped)
+        self.thread = None
 
     def start(self):
         """Start the network thread.
@@ -79,7 +114,10 @@ class Sender:
 
         Do the socket call outside the buffer's Condition, never inside it.
         """
-        raise NotImplementedError
+        # 5 ms timeout so the loop runs even when nothing arrives (drives the timer)
+        self.sock.settimeout(0.005)
+        self.thread = threading.Thread(target=self.networkLoop, daemon=True)
+        self.thread.start()
 
     def send(self, payload):
         """Hand one segment's worth of data to the protocol.
@@ -92,7 +130,23 @@ class Sender:
         reopen it, because there is nothing left to acknowledge. After
         config.PERSIST seconds, transmit anyway.
         """
-        raise NotImplementedError
+        # nextIndex == buf.next here, since only this thread adds segments
+        seg = RDTSegment(seqNum=segment.mask(self.nextIndex), payload=payload)
+
+        # wait for room in the window (TODO task 3: zero-window probe goes here)
+        while not self.buf.putNext(seg, timeout=config.PERSIST):
+            with self.lock:
+                if self.failed:
+                    return False
+        self.nextIndex += 1
+
+        # start the timer before sending so a quick ACK can't miss it
+        with self.lock:
+            if self.deadline is None:
+                self.deadline = time.monotonic() + config.RTO_INIT
+
+        self.sendSegment(seg)
+        return True
 
     def close(self):
         """Wait for every segment to be acknowledged, then take the connection
@@ -100,7 +154,117 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
+        # TODO task 4. main() catches this for now and just sleeps 2 s
         raise NotImplementedError
+
+    # ---- helpers (network thread) ----
+
+    def networkLoop(self):
+        while True:
+            try:
+                data, _ = self.sock.recvfrom(65535)
+            except socket.timeout:
+                data = None
+            except OSError:
+                return  # socket closed by main(), we're done
+
+            if data is not None:
+                self.handleAck(data)
+            self.checkTimer()
+
+    def handleAck(self, data):
+        reason = RDTSegment.validate(data)
+        if reason is not None:
+            seq = self.seqForTrace(data)
+            if reason == "checksum":
+                segment.traceCorrupt(seq)
+            else:
+                segment.traceDrop(seq, reason)
+            return
+
+        seg = RDTSegment.unpack(data)
+        if not seg.isAck:
+            return  # sender should only ever get ACKs
+
+        base, nxt = self.getBaseNext()
+        segment.traceRecv(seg, base, nxt, self.currentWindow())  # state before the ACK
+
+        # is ackNum one of the segments in flight? use inWindow, not <,
+        # so this still works after the sequence numbers wrap
+        inFlight = nxt - base
+        if inFlight == 0 or not segment.inWindow(seg.ackNum, segment.mask(base), inFlight):
+            return  # old/duplicate ACK
+
+        # cumulative ACK: mark everything from base up to ackNum
+        last = base + (seg.ackNum - segment.mask(base)) % segment.space()
+        for i in range(base, last + 1):
+            self.buf.markAcked(i)
+
+        # check outstanding() while holding self.lock, otherwise send() could
+        # add a segment in between and end up with no timer running
+        with self.lock:
+            self.timeouts = 0
+            if self.buf.outstanding() > 0:
+                self.deadline = time.monotonic() + config.RTO_INIT
+            else:
+                self.deadline = None
+
+    def checkTimer(self):
+        now = time.monotonic()
+        with self.lock:
+            if self.deadline is None or now < self.deadline:
+                return
+            if self.buf.outstanding() == 0:
+                self.deadline = None
+                return
+
+            self.timeouts += 1
+            if self.timeouts > self.MAX_TIMEOUTS:
+                self.failed = "no ACK after %d retransmissions" % self.MAX_TIMEOUTS
+                self.deadline = None
+            else:
+                # must reset this, otherwise it fires again on every loop
+                self.deadline = now + config.RTO_INIT
+            failed = self.failed
+
+        if failed:
+            self.buf.close()  # wakes up send() if it's stuck in putNext
+            return
+
+        # GBN: resend the whole window
+        base, nxt = self.getBaseNext()
+        segment.traceTimeout(segment.mask(base), base, nxt)
+        for i in range(base, nxt):
+            seg = self.buf.get(i)
+            if seg is not None:
+                self.sendSegment(seg)
+
+    def sendSegment(self, seg):
+        # don't call this while holding self.lock (currentWindow takes it)
+        base, nxt = self.getBaseNext()
+        try:
+            self.sock.sendto(seg.pack(), self.channelAddr)
+        except OSError:
+            return  # socket already closed
+        segment.traceSend(seg, base, nxt, self.currentWindow())
+
+    def getBaseNext(self):
+        # read both under the buffer's lock so they match each other
+        with self.buf.cv:
+            return self.buf.base, self.buf.next
+
+    def currentWindow(self):
+        # window we're actually using (for the trace); rcvWin matters from task 3
+        with self.lock:
+            return min(config.WINDOW, self.rcvWin)
+
+    @staticmethod
+    def seqForTrace(data):
+        # number to print for a bad datagram: ackNum for ACKs, else seqNum
+        if len(data) < segment.HEADER_LEN:
+            return -1
+        seg = RDTSegment.unpack(data)
+        return seg.ackNum if seg.isAck else seg.seqNum
 
 
 # ============================================================================
