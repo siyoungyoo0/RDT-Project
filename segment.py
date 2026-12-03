@@ -42,7 +42,19 @@ def checksum(data):
     Running this over a whole datagram exactly as received, checksum field
     included, gives zero if and only if nothing changed in transit.
     """
-    raise NotImplementedError
+    if len(data)%2==1:#pad if odd number of bytes
+        data+= b'\x00'
+
+    sum =0 
+    for i in range(0,len(data),2): #loops through 2 bytes at a time
+        word=(data[i]<<8)+ data[i+1] #take first byte and shift bits 8 positions to left and adds second byte
+        sum+=word
+
+    while sum>0xFFFF: #if sum>16 bits fold carry
+        sum=(sum&0xFFFF) + (sum>>16)
+
+    return (~sum) & 0xFFFF #1s complement
+    #raise NotImplementedError
 
 
 class RDTSegment:
@@ -151,10 +163,8 @@ def inWindow(x, base, n):
     space. Comparing sequence numbers with < instead gives the right answer
     only while the space is large enough never to wrap.
     """
-    # how far ahead of base is x, going around the sequence space?
-    # e.g. SEQ_BITS=3, base=6: x=1 is (1-6) % 8 = 3 steps ahead
-    return (x - base) % space() < n
-
+    distance = (x-base)%space() #distance from base to x 
+    return distance<n
 
 def windowLimit(protocol):
     """The largest window this protocol may use in the configured space.
