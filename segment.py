@@ -97,7 +97,20 @@ class RDTSegment:
         a damaged length field is a corruption, and the two are otherwise
         indistinguishable.
         """
-        raise NotImplementedError
+        if len(data)<HEADER_LEN:
+            return "length"
+
+        if checksum(data) !=0: #checks checksum first
+            return "checksum" 
+
+        seqNum,ackNum,flags, chksum,rcvwin,length = struct.unpack(HEADER,data[:HEADER_LEN])
+
+        if flags & FLAG_RESERVED !=0: #valid flags 0x01,0x02,0x03, flags_reserved = 0xFC = 0x1111 1100
+            return "flags"
+        if length != len(data)-HEADER_LEN: #no. of payload data that arrived
+            return "length"
+        return None #datagram is acceptable
+        #raise NotImplementedError
 
     @property
     def isAck(self):
@@ -299,7 +312,25 @@ class RdtBuffer:
         Follow putNext: take the Condition, wait_for the state you need, change
         it, notify_all, release.
         """
-        raise NotImplementedError
+        with self.cv: #acquires the lock
+            ok=self.cv.wait_for(
+                lambda:(self.next - self.base>0) or self.closed,
+                timeout=timeout
+            )
+            if not ok:
+                return None #if wait_for timed out
+
+            if (self.next-self.base==0) and self.closed:
+                return None #if buffer was closed and no segments remain
+
+            seg=self.slots[self.base%self.size]
+            self.slots[self.base%self.size]=None#clears slot
+            self.base+=1 #next expected segment
+
+            self.cv.notify_all()
+            return seg #lock releases upon leaving 'with'
+        
+        #raise NotImplementedError
 
     def putSeqNum(self, seg, index):
         """Place a segment at a logical index that may be ahead of `base`.
