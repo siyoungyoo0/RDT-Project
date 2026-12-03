@@ -50,7 +50,11 @@ class Receiver:
         config.WINDOW until task 5 and segment.checkWindow(protocol) afterward.
         Go-Back-N never needs it: its receive window is one segment.
         """
-        raise NotImplementedError
+        # Set up recieve buffer
+        self.buf = RdtBuffer(config.RCV_BUF)
+        self.sock = sock
+        self.channelAddr = channelAddr
+        self.protocol = protocol
 
     def start(self):
         """Start the network thread.
@@ -68,16 +72,77 @@ class Receiver:
         flow control in task 3 exists to prevent. Keep the socket call and the
         delivery outside the buffer's Condition and it stays survivable.
         """
-        raise NotImplementedError
+        # Start the network thread
+        # daemon=True means the thread will stop too if the main thread ended
+        network_thread = threading.Thread(target=self.networkThread, daemon=True)
+        network_thread.start()
 
+    def networkThread(self):
+        while(True):
+
+            # Get data from socket (requires to be placed in a tuple)
+            data, addr = self.sock.recvfrom(segment.HEADER_LEN + config.MSS)
+
+            # Validate datagram (if it's not valid, discard it and continue reading from the socket)
+            check_result = RDTSegment.validate(data)
+            if ((check_result) is not None):
+
+                # Find sequence num of invalid data if possible
+                if len(data) >= segment.HEADER_LEN:
+                    err_seq_num = RDTSegment.unpack(data).seqNum
+                else:
+                    err_seq_num = -1
+
+                # Log invalid datagram sequence num
+                segment.traceCorrupt(err_seq_num)
+
+                continue # read next data
+
+            # Unpack datagram into RDT segment & log it
+            seg = RDTSegment.unpack(data)
+            segment.traceRecv(seg, self.buf.base, self.buf.next, self.buf.freeSlots())
+            if (seg.isFin):
+                continue    # read next data if it's Fin (no data in fin to read)
+
+            # decide what to do with it:
+            # 1. Send ACK if it's the segment we were waiting for
+            nxt_ack_num = self.buf.firstEmpty()
+            if (seg.seqNum == nxt_ack_num):
+
+                # Place the recieved segment into the buffer to be 
+                self.buf.putSeqNum(seg, seg.seqNum)
+
+            # 2. Re-ACK most recent segment sucessfully recieved once more
+            else:
+                segment.traceDrop(seg.seqNum, "window") # Log segment dropped cuz wasn't the expected one
+                nxt_ack_num = nxt_ack_num - 1 # Seq num of previously accepted segment
+
+            # create an ACK and send it
+            new_ack = RDTSegment(0, segment.mask(nxt_ack_num), segment.FLAG_ACK, 0)
+            self.sock.sendto(new_ack.pack(), self.channelAddr)
+
+            # Log something being sent
+            segment.traceSend(new_ack, self.buf.base, self.buf.next, self.buf.freeSlots())  
+        
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
 
         Return None once the sender has closed the connection and everything
         has been handed over. Each segment must be returned exactly once, ever,
         however many times it arrives.
+
+        ran in the application thread
         """
-        raise NotImplementedError
+        # Blocking wait til segment arrives in buffer to consume
+        seg = self.buf.getNext()
+
+        # Don't give the application data if the segment is wrong
+        if (seg is None):
+            return None
+
+        # Log a segment payload successfully recieved to file & return the payload
+        segment.traceDeliver(seg.seqNum, seg.length)
+        return seg.payload
 
     def waitClosed(self):
         """Block until the connection has been taken down, and report whether
