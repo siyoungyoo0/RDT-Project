@@ -1,4 +1,4 @@
-# Name: <your full name> (<your student number>), <partner> (<their number>)
+# Name: <Si Young Yoo> (<301602820>), <partner> (<their number>)
 """The segment format, the checksum, the sequence space, and the shared buffer.
 
 Both of your programs import this module, which is why the seed lives here: it
@@ -33,8 +33,6 @@ FLAG_RESERVED = 0xFC
 
 def checksum(data):
     """Return the RFC 1071 Internet checksum of data, as an integer.
-
-    You wrote this in project 2. Reuse that code.
 
     Sum the data as 16-bit big-endian words, fold every carry out of the top
     back into the bottom, and take the one's complement of the result. If the
@@ -153,7 +151,9 @@ def inWindow(x, base, n):
     space. Comparing sequence numbers with < instead gives the right answer
     only while the space is large enough never to wrap.
     """
-    raise NotImplementedError
+    # how far ahead of base is x, going around the sequence space?
+    # e.g. SEQ_BITS=3, base=6: x=1 is (1-6) % 8 = 3 steps ahead
+    return (x - base) % space() < n
 
 
 def windowLimit(protocol):
@@ -351,7 +351,18 @@ class RdtBuffer:
         rdtReceiver.py. Placing a segment at the wrong index is therefore not a
         local mistake: it delivers the file in the wrong order.
         """
-        raise NotImplementedError
+        with self.cv:
+            # outside the buffer, or already have this one -> change nothing
+            if not (self.base <= index < self.base + self.size):
+                return False
+            if self.slots[index % self.size] is not None:
+                return False
+
+            self.slots[index % self.size] = seg
+            self.next = max(self.next, index + 1)  # one past the highest placed
+
+            self.cv.notify_all()  # wake receive() if it's waiting on getNext
+            return True
 
     def markAcked(self, index):
         """Flag the segment at `index`, then slide base past a run of acked slots.
@@ -372,7 +383,26 @@ class RdtBuffer:
         which is why one call can free several slots and wake an application
         thread that has been blocked in putNext.
         """
-        raise NotImplementedError
+        with self.cv:
+            if not (self.base <= index < self.next):
+                return False
+            seg = self.slots[index % self.size]
+            if seg is None:
+                return False
+
+            # flag first...
+            seg.acked = True
+
+            # ...then slide base past every acked segment at the front
+            while self.base < self.next:
+                front = self.slots[self.base % self.size]
+                if front is None or not front.acked:
+                    break
+                self.slots[self.base % self.size] = None
+                self.base += 1
+
+            self.cv.notify_all()  # wake send() if it's blocked in putNext
+            return True
 
 
 # ============================================================================
