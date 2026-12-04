@@ -79,9 +79,11 @@ class Receiver:
 
     def networkThread(self):
         while(True):
-
+            try:
             # Get data from socket (requires to be placed in a tuple)
-            data, addr = self.sock.recvfrom(segment.HEADER_LEN + config.MSS)
+                data, addr = self.sock.recvfrom(segment.HEADER_LEN + config.MSS)
+            except OSError:
+                return
 
             # Validate datagram (if it's not valid, discard it and continue reading from the socket)
             check_result = RDTSegment.validate(data)
@@ -104,25 +106,29 @@ class Receiver:
             if (seg.isFin):
                 continue    # read next data if it's Fin (no data in fin to read)
 
+            rcvBase=self.buf.firstEmpty() #receiver window base
             # decide what to do with it:
             # 1. Send ACK if it's the segment we were waiting for
-            nxt_ack_num = self.buf.firstEmpty()
-            if (seg.seqNum == nxt_ack_num):
 
-                # Place the recieved segment into the buffer to be 
-                self.buf.putSeqNum(seg, seg.seqNum)
+            if seg.seqNum == segment.mask(rcvBase):
+                # Place the received segment into the buffer to be 
+                self.buf.putSeqNum(seg, rcvBase)#stores arriving segment into the receive buffer
+                ackNum=rcvBase
+
+                #ack to send back to sender
+                new_ack=RDTSegment(0, segment.mask(ackNum), segment.FLAG_ACK, self.buf.freeSlots())
+                
+                self.sock.sendto(new_ack.pack(), self.channelAddr)
+                segment.traceSend(new_ack, self.buf.base, self.buf.next, self.buf.freeSlots())
 
             # 2. Re-ACK most recent segment sucessfully recieved once more
             else:
                 segment.traceDrop(seg.seqNum, "window") # Log segment dropped cuz wasn't the expected one
-                nxt_ack_num = nxt_ack_num - 1 # Seq num of previously accepted segment
-
-            # create an ACK and send it
-            new_ack = RDTSegment(0, segment.mask(nxt_ack_num), segment.FLAG_ACK, 0)
-            self.sock.sendto(new_ack.pack(), self.channelAddr)
-
-            # Log something being sent
-            segment.traceSend(new_ack, self.buf.base, self.buf.next, self.buf.freeSlots())  
+                if rcvBase>0:  #if 0, seg 0 was lost and no valid data had been delivered
+                    ackNum=rcvBase-1  #last succesively received expected segment
+                    new_ack=RDTSegment(0,segment.mask(ackNum),segment.FLAG_ACK,self.buf.freeSlots())
+                    self.sock.sendto(new_ack.pack(),self.channelAddr) #packs ack header and checksum and transmit to channel
+                    segment.traceSend(new_ack,self.buf.base,self.buf.next,self.buf.freeSlots())  
         
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
