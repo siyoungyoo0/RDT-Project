@@ -133,11 +133,17 @@ class Sender:
         # nextIndex == buf.next here, since only this thread adds segments
         seg = RDTSegment(seqNum=segment.mask(self.nextIndex), payload=payload)
 
-        # wait for room in the window (TODO task 3: zero-window probe goes here)
+        # wait for room in the window
         while not self.buf.putNext(seg, timeout=config.PERSIST):
             with self.lock:
                 if self.failed:
                     return False
+                closed = (self.rcvWin == 0)
+            # Force place seg into buffer after 'PERSIST' amount of tiem and if reciever is full
+            # in case ACK sent by reciever telling sender there is more window room is lost
+            if (closed and self.buf.outstanding() == 0):
+                self.buf.putNext(seg, force=True)
+                break
         self.nextIndex += 1
 
         # start the timer before sending so a quick ACK can't miss it
@@ -187,6 +193,13 @@ class Sender:
             return  # sender should only ever get ACKs
 
         base, nxt = self.getBaseNext()
+
+        with self.lock:
+            self.rcvWin = seg.rcvWin
+
+        # Read rcvWin to set limit on how many segments in flight allowed
+        self.buf.setLimit(min(config.WINDOW, seg.rcvWin))
+
         segment.traceRecv(seg, base, nxt, self.currentWindow())  # state before the ACK
 
         # is ackNum one of the segments in flight? use inWindow, not <,
