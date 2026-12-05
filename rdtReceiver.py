@@ -110,26 +110,22 @@ class Receiver:
                 continue    # read next data if it's Fin (no data in fin to read)
 
             rcvBase=self.buf.firstEmpty() #receiver window base
+
             # decide what to do with it:
-            # 1. Send ACK if it's the segment we were waiting for
+            # 1. Send ACK if it's the segment we were waiting for AND if seg was succesfully buffered
+            if seg.seqNum == segment.mask(rcvBase) and self.buf.putSeqNum(seg,rcvBase):
+                ackNum=rcvBase
 
-            if seg.seqNum == segment.mask(rcvBase):
-                #check if segment was succesfully buffered
-                if self.buf.putSeqNum(seg,rcvBase):
-                # Place the received segment into the buffer to be 
-                    #self.buf.putSeqNum(seg, rcvBase)#stores arriving segment into the receive buffer
-                    ackNum=rcvBase
+                #ack to send back to sender
+                new_ack=RDTSegment(0, segment.mask(ackNum), segment.FLAG_ACK, self.buf.freeSlots())
 
-                    #ack to send back to sender
-                    new_ack=RDTSegment(0, segment.mask(ackNum), segment.FLAG_ACK, self.buf.freeSlots())
-
-                    try:
-                        self.sock.sendto(new_ack.pack(), self.channelAddr)
-                    except OSError:
-                        return
-                    with self.buf.cv:
-                        base,nxt=self.buf.base,self.buf.next
-                    segment.traceSend(new_ack,base,nxt, self.buf.freeSlots())
+                try:
+                    self.sock.sendto(new_ack.pack(), self.channelAddr)
+                except OSError:
+                    return
+                with self.buf.cv:
+                    base,nxt=self.buf.base,self.buf.next
+                segment.traceSend(new_ack,base,nxt, self.buf.freeSlots())
 
             # 2. Re-ACK most recent segment sucessfully recieved once more
             else:
