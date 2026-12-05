@@ -105,7 +105,9 @@ class Receiver:
 
             # Unpack datagram into RDT segment & log it
             seg = RDTSegment.unpack(data)
-            segment.traceRecv(seg, self.buf.base, self.buf.next, self.buf.freeSlots())
+            with self.buf.cv:
+                segment.traceRecv(seg, self.buf.base, self.buf.next, self.buf.freeSlots())
+            
             if (seg.isFin):
                 continue    # read next data if it's Fin (no data in fin to read)
 
@@ -125,7 +127,7 @@ class Receiver:
                     return
                 with self.buf.cv:
                     base,nxt=self.buf.base,self.buf.next
-                segment.traceSend(new_ack,base,nxt, self.buf.freeSlots())
+                segment.traceSend(new_ack,base,nxt, new_ack.rcvWin)
 
             # 2. Re-ACK most recent segment sucessfully recieved once more
             else:
