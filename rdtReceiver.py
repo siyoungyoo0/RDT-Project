@@ -95,9 +95,12 @@ class Receiver:
                 else:
                     err_seq_num = -1
 
+                #only logs checksum errors
+                if check_result =="checksum":
                 # Log invalid datagram sequence num
-                segment.traceCorrupt(err_seq_num)
-
+                    segment.traceCorrupt(err_seq_num)
+                else:
+                    segment.traceDrop(err_seq_num,check_result)
                 continue # read next data
 
             # Unpack datagram into RDT segment & log it
@@ -111,24 +114,37 @@ class Receiver:
             # 1. Send ACK if it's the segment we were waiting for
 
             if seg.seqNum == segment.mask(rcvBase):
+                #check if segment was succesfully buffered
+                if self.buf.putSeqNum(seg,rcvBase):
                 # Place the received segment into the buffer to be 
-                self.buf.putSeqNum(seg, rcvBase)#stores arriving segment into the receive buffer
-                ackNum=rcvBase
+                    #self.buf.putSeqNum(seg, rcvBase)#stores arriving segment into the receive buffer
+                    ackNum=rcvBase
 
-                #ack to send back to sender
-                new_ack=RDTSegment(0, segment.mask(ackNum), segment.FLAG_ACK, self.buf.freeSlots())
-                
-                self.sock.sendto(new_ack.pack(), self.channelAddr)
-                segment.traceSend(new_ack, self.buf.base, self.buf.next, self.buf.freeSlots())
+                    #ack to send back to sender
+                    new_ack=RDTSegment(0, segment.mask(ackNum), segment.FLAG_ACK, self.buf.freeSlots())
+
+                    try:
+                        self.sock.sendto(new_ack.pack(), self.channelAddr)
+                    except OSError:
+                        return
+                    with self.buf.cv:
+                        base,nxt=self.buf.base,self.buf.next
+                    segment.traceSend(new_ack,base,nxt, self.buf.freeSlots())
 
             # 2. Re-ACK most recent segment sucessfully recieved once more
             else:
+                #buffer is full  
                 segment.traceDrop(seg.seqNum, "window") # Log segment dropped cuz wasn't the expected one
                 if rcvBase>0:  #if 0, seg 0 was lost and no valid data had been delivered
                     ackNum=rcvBase-1  #last succesively received expected segment
                     new_ack=RDTSegment(0,segment.mask(ackNum),segment.FLAG_ACK,self.buf.freeSlots())
-                    self.sock.sendto(new_ack.pack(),self.channelAddr) #packs ack header and checksum and transmit to channel
-                    segment.traceSend(new_ack,self.buf.base,self.buf.next,self.buf.freeSlots())  
+                    try:
+                        self.sock.sendto(new_ack.pack(),self.channelAddr) #packs ack header and checksum and transmit to channel
+                    except OSError:
+                        return
+                    with self.buf.cv:
+                        base,nxt=self.buf.base,self.buf.next
+                    segment.traceSend(new_ack,base,nxt,self.buf.freeSlots())  
         
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
