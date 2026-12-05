@@ -27,7 +27,22 @@ class Receiver:
     Two threads. The network thread you start in start() owns the socket and
     decides what to do with each arriving segment; the application thread calls
     receive() and blocks until there is something in order to hand it.
+
+    Locks:
+      buf.cv     - the buffer's Condition, as on the sender.
+      self.lock  - protects lastFin. Never held during a socket call.
+
+    lastFin is None until a FIN arrives. After that it holds the time the
+    receiver last answered a FIN. waitClosed() lingers until LINGER seconds
+    pass with no FIN.
     """
+
+    # This is TCP's TIME_WAIT. Every FIN restarts it, so the receiver exits
+    # only after the sender has gone LINGER seconds without resending its FIN.
+    # 8 RTOs means about 7 FIN retransmissions in a row would all have to be
+    # lost. The 2 second cap bounds how long the receiver waits after the
+    # transfer.
+    LINGER = min(2.0, 8 * config.RTO_INIT)
 
     def __init__(self, sock, channelAddr, protocol):
         """Set up the receive buffer.
@@ -55,6 +70,9 @@ class Receiver:
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
+
+        self.lock = threading.Lock()
+        self.lastFin = None  # monotonic time of the last FIN we answered
 
     def start(self):
         """Start the network thread.
@@ -108,10 +126,34 @@ class Receiver:
             with self.buf.cv:
                 segment.traceRecv(seg, self.buf.base, self.buf.next, self.buf.freeSlots())
             
-            if (seg.isFin):
-                continue    # read next data if it's Fin (no data in fin to read)
-
             rcvBase=self.buf.firstEmpty() #receiver window base
+
+            with self.lock:
+                finished = self.lastFin is not None
+
+            if seg.isFin:
+                # The sender sends FIN only after all data is acked, so its
+                # seqNum is our rcvBase. Answer every copy, resends included.
+                if seg.seqNum != segment.mask(rcvBase):
+                    segment.traceDrop(seg.seqNum, "window")
+                    continue
+                with self.lock:
+                    self.lastFin = time.monotonic()
+                self.buf.close()  # receive() returns None once the buffer drains
+                fin_ack = RDTSegment(ackNum=seg.seqNum,
+                                     flags=segment.FLAG_ACK | segment.FLAG_FIN,
+                                     rcvWin=self.buf.freeSlots())
+                try:
+                    self.sock.sendto(fin_ack.pack(), self.channelAddr)
+                except OSError:
+                    return
+                with self.buf.cv:
+                    base,nxt=self.buf.base,self.buf.next
+                segment.traceSend(fin_ack, base, nxt, fin_ack.rcvWin)
+                continue
+
+            if finished:
+                continue  # the stream has ended, so deliver nothing after the FIN
 
             # decide what to do with it:
             # 1. Send ACK if it's the segment we were waiting for AND if seg was succesfully buffered
@@ -173,7 +215,15 @@ class Receiver:
         left to answer. Wait a bounded time, answer any further FIN, and only
         then return.
         """
-        raise NotImplementedError
+        while True:
+            with self.lock:
+                last = self.lastFin
+            if last is None:
+                return False  # the stream ended without a FIN
+            remaining = last + self.LINGER - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(remaining, 0.05))
 
 
 # ============================================================================
