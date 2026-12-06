@@ -169,11 +169,19 @@ def inWindow(x, base, n):
 def windowLimit(protocol):
     """The largest window this protocol may use in the configured space.
 
-    One of the two protocols tolerates a window one short of the whole space,
-    and the other needs half of it. Work out which, and why, before you write
-    this: the reason is a question you will be asked.
+    Go-Back-N has a receive window of 1, so it only has to tell the one number
+    it expects from every other. Its sender may use up to space() - 1 numbers
+    in flight, so N <= 2**k - 1.
+
+    Selective Repeat's receiver must tell a segment still ahead of rcvBase from
+    one already delivered (rcvBase - N .. rcvBase - 1). Those two ranges must
+    not overlap in modular arithmetic, so 2N <= space(), i.e. N <= 2**(k-1).
     """
-    raise NotImplementedError
+    if protocol == "gbn":
+        return space() - 1
+    if protocol == "sr":
+        return space() // 2
+    raise ValueError("unknown protocol: %r" % (protocol,))
 
 
 # --- GIVEN WINDOW CHECK - do not modify ---
