@@ -1,4 +1,4 @@
-# Name: <your full name> (<your student number>), <partner> (<their number>)
+# Name: <Si Young Yoo> (<301602820>), <Angelina Lee> (301635443),<partner> (<their number>)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
@@ -81,13 +81,15 @@ class Sender:
         and it does not change; measuring the path is the bonus.
         """
         # SR is task 5 -- raising here makes checkSetup show it as "pending"
-        if protocol != "gbn":
+        if protocol != "gbn":#comment/delete these 2 lines when rdt receiver for task 5 done
             raise NotImplementedError("sr not done yet (task 5)")
 
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
 
+        #task5
+        #self.buf=RdtBuffer(segment.checkWindow(protocol)) uncomment this line and comment out next line when rdt receiver for task5 is done
         self.buf = RdtBuffer(config.WINDOW)  # TODO task 5: checkWindow(protocol)
 
         self.lock = threading.Lock()
@@ -152,6 +154,15 @@ class Sender:
                 self.deadline = time.monotonic() + config.RTO_INIT
 
         self.sendSegment(seg)
+
+        #task5
+        if self.protocol=="sr":
+            seg.deadline=time.monotonic()+config.RTO_INIT
+        else:
+            #start global deadline if not running
+            with self.lock:
+                if self.deadline is None:
+                    self.deadline=time.monotonic()+config.RTO_INIT
         return True
 
     def close(self):
@@ -210,8 +221,16 @@ class Sender:
 
         # cumulative ACK: mark everything from base up to ackNum
         last = base + (seg.ackNum - segment.mask(base)) % segment.space()
-        for i in range(base, last + 1):
-            self.buf.markAcked(i)
+        
+        if self.protocol=="sr":
+            #mark only the single accked segments
+            self.buf.markAcked(last)
+            ack_segment=self.buf.get(last)
+            if ack_segment is not None:
+                ack_segment.deadline = None#stop the timer for this segment
+        else: #gbn behavior
+            for i in range(base, last + 1):
+                self.buf.markAcked(i)
 
         # check outstanding() while holding self.lock, otherwise send() could
         # add a segment in between and end up with no timer running
@@ -224,25 +243,37 @@ class Sender:
 
     def checkTimer(self):
         now = time.monotonic()
-        with self.lock:
-            if self.deadline is None or now < self.deadline:
-                return
-            if self.buf.outstanding() == 0:
-                self.deadline = None
-                return
+        base,nxt=self.getBaseNext()
+        if self.protocol=="sr":
+            for i in range(base,nxt): #checks every segment in flight
+                seg=self.buf.get(i)
+                if seg is None or seg.deadline is None:
+                    continue
 
-            self.timeouts += 1
-            if self.timeouts > self.MAX_TIMEOUTS:
-                self.failed = "no ACK after %d retransmissions" % self.MAX_TIMEOUTS
-                self.deadline = None
-            else:
-                # must reset this, otherwise it fires again on every loop
-                self.deadline = now + config.RTO_INIT
-            failed = self.failed
+                if now>=seg.deadline:
+                    segment.traceTimeout(segment.mask(i),base,nxt)
+                    self.sendSegment(seg)
+                    seg.deadline = now+config.RTO_INIT #resets the timer for this segment
+        else: #GBN behavior(single window-wide timer retransmits all [base,nxt))
+            with self.lock:
+                if self.deadline is None or now < self.deadline:
+                    return
+                if self.buf.outstanding() == 0:
+                    self.deadline = None
+                    return
 
-        if failed:
-            self.buf.close()  # wakes up send() if it's stuck in putNext
-            return
+                self.timeouts += 1
+                if self.timeouts > self.MAX_TIMEOUTS:
+                    self.failed = "no ACK after %d retransmissions" % self.MAX_TIMEOUTS
+                    self.deadline = None
+                else:
+                    # must reset this, otherwise it fires again on every loop
+                    self.deadline = now + config.RTO_INIT
+                failed = self.failed
+
+            if failed:
+                self.buf.close()  # wakes up send() if it's stuck in putNext
+                return
 
         # GBN: resend the whole window
         base, nxt = self.getBaseNext()
