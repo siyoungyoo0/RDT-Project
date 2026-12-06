@@ -31,8 +31,10 @@ class Sender:
       buf.cv     - the buffer's Condition. Protects slots, base, next, limit,
                    closed. We only touch those through RdtBuffer methods
                    (plus getBaseNext, which just reads them).
-      self.lock  - protects deadline, rcvWin, failed, timeouts.
+      self.lock  - protects deadline, rcvWin, failed, timeouts, fin.
                    Never held during a socket call or putNext/getNext.
+      finDone    - a threading.Event. The network thread sets it when the FIN
+                   is acknowledged or the transfer fails. close() waits on it.
       nextIndex  - only used by the app thread, so no lock needed.
     If we need both locks we always take self.lock first, then buf.cv.
 
@@ -41,6 +43,8 @@ class Sender:
       - an ACK that moves base restarts it, or stops it if nothing is left
       - on timeout: resend everything in [base, next) and restart it
       - duplicate ACKs don't touch it
+      - the FIN uses the same deadline. close() sends it once the window is
+        empty, the timer resends it on expiry, and FIN|ACK stops the timer
     """
 
     # give up after this many timeouts in a row with no progress (~4.5 s)
@@ -97,6 +101,8 @@ class Sender:
         self.rcvWin = config.WINDOW  # TODO task 3: read from ACKs
         self.failed = None
         self.timeouts = 0
+        self.fin = None                  # the FIN while it is unacknowledged
+        self.finDone = threading.Event()
 
         self.nextIndex = 0  # index of the next new segment (not wrapped)
         self.thread = None
@@ -171,8 +177,29 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        # TODO task 4. main() catches this for now and just sleeps 2 s
-        raise NotImplementedError
+        # 1. wait until every data segment is acknowledged. This wait is
+        #    bounded. If ACKs stop coming, checkTimer gives up after
+        #    MAX_TIMEOUTS and closes buf.
+        with self.buf.cv:
+            self.buf.cv.wait_for(lambda: self.buf.next == self.buf.base
+                                 or self.buf.closed)
+
+        # 2. send the FIN. It takes the index the next data segment would have
+        #    used, and runs on the same deadline as data segments.
+        with self.lock:
+            if self.failed:
+                return False
+            self.fin = RDTSegment(seqNum=segment.mask(self.nextIndex),
+                                  flags=segment.FLAG_FIN)
+            self.timeouts = 0
+            self.deadline = time.monotonic() + config.RTO_INIT
+            fin = self.fin
+        self.sendSegment(fin)
+
+        # 3. wait for FIN|ACK, or for checkTimer to give up on the FIN
+        self.finDone.wait()
+        with self.lock:
+            return self.failed is None
 
     # ---- helpers (network thread) ----
 
@@ -213,6 +240,17 @@ class Sender:
 
         segment.traceRecv(seg, base, nxt, self.currentWindow())  # state before the ACK
 
+        # A FIN|ACK means the receiver has everything. Stop the timer and let
+        # close() return.
+        if seg.isFin:
+            with self.lock:
+                if self.fin is None or seg.ackNum != self.fin.seqNum:
+                    return  # duplicate FIN|ACK
+                self.fin = None
+                self.deadline = None
+            self.finDone.set()
+            return
+
         # is ackNum one of the segments in flight? use inWindow, not <,
         # so this still works after the sequence numbers wrap
         inFlight = nxt - base
@@ -224,10 +262,11 @@ class Sender:
         
         if self.protocol=="sr":
             #mark only the single accked segments
-            self.buf.markAcked(last)
             ack_segment=self.buf.get(last)
             if ack_segment is not None:
                 ack_segment.deadline = None#stop the timer for this segment
+            self.buf.markAcked(last)
+        
         else: #gbn behavior
             for i in range(base, last + 1):
                 self.buf.markAcked(i)
@@ -243,25 +282,42 @@ class Sender:
 
     def checkTimer(self):
         now = time.monotonic()
-        base,nxt=self.getBaseNext()
+    
         if self.protocol=="sr":
+            base,nxt=self.getBaseNext()
             for i in range(base,nxt): #checks every segment in flight
                 seg=self.buf.get(i)
                 if seg is None or seg.deadline is None:
                     continue
 
-                if now>=seg.deadline:
+                if now>=seg.deadline:#if an individual segments timer has expired , resends only that segment
                     segment.traceTimeout(segment.mask(i),base,nxt)
                     self.sendSegment(seg)
                     seg.deadline = now+config.RTO_INIT #resets the timer for this segment
+
+            with self.lock: #if self.fin times out under SR , it gets retransmitted so the reciever can acknowledge it and let close() exit cleanly
+                fin=self.fin
+                if fin is not None and self.deadline is not None and now>=self.deadline:
+                    self.deadline=not+config.RTO_INIT
+                    fin_tosend=fin
+                else:
+                    fin_tosend=None
+
+            if fin_tosend is not None:
+                self.sendSegment(fin_tosend)
+
+            return
+                
         else: #GBN behavior(single window-wide timer retransmits all [base,nxt))
+        
             with self.lock:
                 if self.deadline is None or now < self.deadline:
                     return
-                if self.buf.outstanding() == 0:
+                fin = self.fin
+                if self.buf.outstanding() == 0 and fin is None:
                     self.deadline = None
-                    return
-
+                    return        
+                
                 self.timeouts += 1
                 if self.timeouts > self.MAX_TIMEOUTS:
                     self.failed = "no ACK after %d retransmissions" % self.MAX_TIMEOUTS
@@ -272,16 +328,19 @@ class Sender:
                 failed = self.failed
 
             if failed:
-                self.buf.close()  # wakes up send() if it's stuck in putNext
+                self.buf.close()     # wakes up send() if it's stuck in putNext
+                self.finDone.set()   # and close() if it's waiting on the FIN
                 return
 
-        # GBN: resend the whole window
+        # GBN: resend the whole window, then the FIN if close() has sent it
         base, nxt = self.getBaseNext()
         segment.traceTimeout(segment.mask(base), base, nxt)
         for i in range(base, nxt):
             seg = self.buf.get(i)
             if seg is not None:
                 self.sendSegment(seg)
+        if fin is not None:
+            self.sendSegment(fin)
 
     def sendSegment(self, seg):
         # don't call this while holding self.lock (currentWindow takes it)
