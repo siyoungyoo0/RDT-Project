@@ -67,6 +67,7 @@ class Receiver:
         """
         # Set up recieve buffer
         self.buf = RdtBuffer(config.RCV_BUF)
+        self.N = segment.checkWindow(protocol)
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
@@ -155,7 +156,12 @@ class Receiver:
             if finished:
                 continue  # the stream has ended, so deliver nothing after the FIN
 
-            # decide what to do with it:
+            # Handle ACK's with protocol selective Repeat
+            if (self.protocol == "sr"): 
+                self.handleSelectiveRepeat(seg, rcvBase)
+                continue
+
+            # Handle ACK's
             # 1. Send ACK if it's the segment we were waiting for AND if seg was succesfully buffered
             if seg.seqNum == segment.mask(rcvBase) and self.buf.putSeqNum(seg,rcvBase):
                 ackNum=rcvBase
@@ -224,6 +230,63 @@ class Receiver:
             if remaining <= 0:
                 return True
             time.sleep(min(remaining, 0.05))
+
+    def handleSelectiveRepeat(self, seg, rcvBase):
+        # CASE 1: seg is within the window (expected or future seg)
+        if (segment.inWindow(seg.seqNum, segment.mask(rcvBase), self.N)):
+
+            # Find the index to place the out-of-order segment in order
+            index = rcvBase + (seg.seqNum - segment.mask(rcvBase)) % segment.space()
+            
+            # Store the segment at index into the buffer
+            if (self.buf.putSeqNum(seg, index)):
+                new_ack = new_ack=RDTSegment(0, segment.mask(index), segment.FLAG_ACK, self.buf.freeSlots())
+            # This is a duplicated segment
+            elif (self.buf.get(index) is not None):
+                segment.traceDrop(seg.seqNum, "dup")
+                new_ack = new_ack=RDTSegment(0, segment.mask(index), segment.FLAG_ACK, self.buf.freeSlots())
+            # Buffer has no room
+            else:
+                segment.traceDrop(seg.seqNum, "window")
+                if (rcvBase > 0): 
+                    new_ack = new_ack=RDTSegment(0, segment.mask(rcvBase - 1), segment.FLAG_ACK, self.buf.freeSlots())
+                    try:
+                        self.sock.sendto(new_ack.pack(), self.channelAddr)
+                    except OSError:
+                        return
+                    with self.buf.cv:
+                        base,nxt=self.buf.base,self.buf.next
+                    segment.traceSend(new_ack,base,nxt, new_ack.rcvWin)
+            
+            # ACK segment sucessfully recieved OR previous segment processed if buf methods failed
+            try:
+                self.sock.sendto(new_ack.pack(), self.channelAddr)
+            except OSError:
+                return
+            with self.buf.cv:
+                base,nxt=self.buf.base,self.buf.next
+            segment.traceSend(new_ack,base,nxt, new_ack.rcvWin)
+            return
+
+        # CASE 2: seg was already recieved + processed to application layer
+        if (segment.inWindow(seg.seqNum, segment.mask(rcvBase - self.N), self.N)):
+
+            # Drop the segment and Re-ACK to tell the sender we already got it
+            segment.traceDrop(seg.seqNum, "dup")
+            back = ((segment.mask(rcvBase) - seg.seqNum) % segment.space())
+            prev_seg_index = rcvBase - back
+            new_ack = new_ack=RDTSegment(0, segment.mask(prev_seg_index), segment.FLAG_ACK, self.buf.freeSlots())
+            try:
+                self.sock.sendto(new_ack.pack(), self.channelAddr)
+            except OSError:
+                return
+            with self.buf.cv:
+                base,nxt=self.buf.base,self.buf.next
+            segment.traceSend(new_ack,base,nxt, new_ack.rcvWin)
+            return
+
+        # CASE 3: invalid/unwanted segment (log a segment was dropped)
+        segment.traceDrop(seg.seqNum, "window")
 
 
 # ============================================================================
