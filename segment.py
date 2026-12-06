@@ -332,13 +332,13 @@ class RdtBuffer:
         """
         with self.cv: #acquires the lock
             ok=self.cv.wait_for(
-                lambda:(self.next - self.base>0) or self.closed,
+                lambda: (self.slots[self.base % self.size] is not None) or self.closed,
                 timeout=timeout
             )
             if not ok:
                 return None #if wait_for timed out
 
-            if (self.next-self.base==0) and self.closed:
+            if (self.slots[self.base % self.size] is None) and self.closed:
                 return None #if buffer was closed and no segments remain
 
             seg=self.slots[self.base%self.size]

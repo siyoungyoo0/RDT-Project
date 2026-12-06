@@ -32,7 +32,7 @@ class Sender:
                    closed. We only touch those through RdtBuffer methods
                    (plus getBaseNext, which just reads them).
       self.lock  - protects deadline, rcvWin, failed, timeouts, fin.
-                   Never held during a socket call or putNext/getNext.
+                   Never held during a socket call or putNext/handlet.
       finDone    - a threading.Event. The network thread sets it when the FIN
                    is acknowledged or the transfer fails. close() waits on it.
       nextIndex  - only used by the app thread, so no lock needed.
@@ -84,17 +84,13 @@ class Sender:
         Cancelling a timer is then an assignment. The value is config.RTO_INIT
         and it does not change; measuring the path is the bonus.
         """
-        # SR is task 5 -- raising here makes checkSetup show it as "pending"
-        if protocol != "gbn":#comment/delete these 2 lines when rdt receiver for task 5 done
-            raise NotImplementedError("sr not done yet (task 5)")
-
+    
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
 
         #task5
-        #self.buf=RdtBuffer(segment.checkWindow(protocol)) uncomment this line and comment out next line when rdt receiver for task5 is done
-        self.buf = RdtBuffer(config.WINDOW)  # TODO task 5: checkWindow(protocol)
+        self.buf=RdtBuffer(segment.checkWindow(protocol)) 
 
         self.lock = threading.Lock()
         self.deadline = None         # None = timer not running

@@ -240,24 +240,16 @@ class Receiver:
             
             # Store the segment at index into the buffer
             if (self.buf.putSeqNum(seg, index)):
-                new_ack = new_ack=RDTSegment(0, segment.mask(index), segment.FLAG_ACK, self.buf.freeSlots())
+                new_ack =RDTSegment(0, segment.mask(index), segment.FLAG_ACK, self.buf.freeSlots())
             # This is a duplicated segment
             elif (self.buf.get(index) is not None):
                 segment.traceDrop(seg.seqNum, "dup")
-                new_ack = new_ack=RDTSegment(0, segment.mask(index), segment.FLAG_ACK, self.buf.freeSlots())
+                new_ack =RDTSegment(0, segment.mask(index), segment.FLAG_ACK, self.buf.freeSlots())
             # Buffer has no room
             else:
                 segment.traceDrop(seg.seqNum, "window")
-                if (rcvBase > 0): 
-                    new_ack = new_ack=RDTSegment(0, segment.mask(rcvBase - 1), segment.FLAG_ACK, self.buf.freeSlots())
-                    try:
-                        self.sock.sendto(new_ack.pack(), self.channelAddr)
-                    except OSError:
-                        return
-                    with self.buf.cv:
-                        base,nxt=self.buf.base,self.buf.next
-                    segment.traceSend(new_ack,base,nxt, new_ack.rcvWin)
-            
+                
+                return
             # ACK segment sucessfully recieved OR previous segment processed if buf methods failed
             try:
                 self.sock.sendto(new_ack.pack(), self.channelAddr)
