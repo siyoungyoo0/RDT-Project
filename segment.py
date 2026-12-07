@@ -1,4 +1,4 @@
-# Name: <Si Young Yoo> (<301602820>), <partner> (<their number>)
+# Name: <Si Young Yoo> (<301602820>), <Angelina Lee> (<301635443>), <Mitchell Verma> (<301619990>)
 """The segment format, the checksum, the sequence space, and the shared buffer.
 
 Both of your programs import this module, which is why the seed lives here: it

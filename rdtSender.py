@@ -1,4 +1,4 @@
-# Name: <Si Young Yoo> (<301602820>), <Angelina Lee> (301635443),<partner> (<their number>)
+# Name: <Si Young Yoo> (<301602820>), <Angelina Lee> (<301635443>), <Mitchell Verma> (<301619990>)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
