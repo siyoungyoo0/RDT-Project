@@ -72,6 +72,10 @@ class Receiver:
         self.channelAddr = channelAddr
         self.protocol = protocol
 
+        # counter to log what seg was deliverd instead of seg.seqNum, 
+        # which will be the wrapped around val instead
+        self.delivered = 0  
+
         self.lock = threading.Lock()
         self.lastFin = None  # monotonic time of the last FIN we answered
 
@@ -209,7 +213,8 @@ class Receiver:
             return None
 
         # Log a segment payload successfully recieved to file & return the payload
-        segment.traceDeliver(seg.seqNum, seg.length)
+        segment.traceDeliver(self.delivered, seg.length)
+        self.delivered += 1
         return seg.payload
 
     def waitClosed(self):
