@@ -155,6 +155,15 @@ def mask(n):
 # --- END GIVEN SEQUENCE HELPERS ---
 
 
+def unwrap(wire, base):
+    """The logical index at or after `base` that travels as `wire`.
+
+    The inverse of mask() within one lap of the sequence space. Only when
+    inWindow(wire, mask(base), n) is true is the result in base .. base+n-1.
+    """
+    return base + (wire - mask(base)) % space()
+
+
 def inWindow(x, base, n):
     """Is x within the n consecutive sequence numbers starting at base?
 
@@ -331,22 +340,22 @@ class RdtBuffer:
         it, notify_all, release.
         """
         with self.cv: #acquires the lock
-            ok=self.cv.wait_for(
-                lambda:(self.next - self.base>0) or self.closed,
+            # Wait for the segment AT base. Under Selective Repeat a later
+            # segment can sit past a gap, and base must not move until the
+            # gap fills.
+            self.cv.wait_for(
+                lambda: self.slots[self.base % self.size] is not None or self.closed,
                 timeout=timeout
             )
-            if not ok:
-                return None #if wait_for timed out
+            seg = self.slots[self.base % self.size]
+            if seg is None:
+                return None # timed out, or closed with nothing left at base
 
-            if (self.next-self.base==0) and self.closed:
-                return None #if buffer was closed and no segments remain
-
-            seg=self.slots[self.base%self.size]
-            self.slots[self.base%self.size]=None#clears slot
-            self.base+=1 #next expected segment
+            self.slots[self.base % self.size] = None # clears slot
+            self.base += 1 # next expected segment
 
             self.cv.notify_all()
-            return seg #lock releases upon leaving 'with'
+            return seg # lock releases upon leaving 'with'
         
         #raise NotImplementedError
 

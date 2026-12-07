@@ -65,7 +65,8 @@ class Receiver:
         config.WINDOW until task 5 and segment.checkWindow(protocol) afterward.
         Go-Back-N never needs it: its receive window is one segment.
         """
-        # Set up recieve buffer
+        # Set up receive buffer and validate window size against sequence space
+        self.window = segment.checkWindow(protocol)
         self.buf = RdtBuffer(config.RCV_BUF)
         self.sock = sock
         self.channelAddr = channelAddr
@@ -73,6 +74,7 @@ class Receiver:
 
         self.lock = threading.Lock()
         self.lastFin = None  # monotonic time of the last FIN we answered
+        self.delivered = 0   # unwrapped index of next segment to deliver (app thread)
 
     def start(self):
         """Start the network thread.
@@ -124,9 +126,11 @@ class Receiver:
             # Unpack datagram into RDT segment & log it
             seg = RDTSegment.unpack(data)
             with self.buf.cv:
-                segment.traceRecv(seg, self.buf.base, self.buf.next, self.buf.freeSlots())
-            
-            rcvBase=self.buf.firstEmpty() #receiver window base
+                base, nxt = self.buf.base, self.buf.next
+                free = max(0, self.buf.size - (nxt - base))
+            segment.traceRecv(seg, base, nxt, free)
+
+            rcvBase = self.buf.firstEmpty()  # receiver window base
 
             with self.lock:
                 finished = self.lastFin is not None
@@ -140,51 +144,63 @@ class Receiver:
                 with self.lock:
                     self.lastFin = time.monotonic()
                 self.buf.close()  # receive() returns None once the buffer drains
-                fin_ack = RDTSegment(ackNum=seg.seqNum,
-                                     flags=segment.FLAG_ACK | segment.FLAG_FIN,
-                                     rcvWin=self.buf.freeSlots())
-                try:
-                    self.sock.sendto(fin_ack.pack(), self.channelAddr)
-                except OSError:
-                    return
-                with self.buf.cv:
-                    base,nxt=self.buf.base,self.buf.next
-                segment.traceSend(fin_ack, base, nxt, fin_ack.rcvWin)
+                self.sendAck(rcvBase, segment.FLAG_ACK | segment.FLAG_FIN)
                 continue
 
             if finished:
                 continue  # the stream has ended, so deliver nothing after the FIN
 
-            # decide what to do with it:
-            # 1. Send ACK if it's the segment we were waiting for AND if seg was succesfully buffered
-            if seg.seqNum == segment.mask(rcvBase) and self.buf.putSeqNum(seg,rcvBase):
-                ackNum=rcvBase
-
-                #ack to send back to sender
-                new_ack=RDTSegment(0, segment.mask(ackNum), segment.FLAG_ACK, self.buf.freeSlots())
-
-                try:
-                    self.sock.sendto(new_ack.pack(), self.channelAddr)
-                except OSError:
-                    return
-                with self.buf.cv:
-                    base,nxt=self.buf.base,self.buf.next
-                segment.traceSend(new_ack,base,nxt, new_ack.rcvWin)
-
-            # 2. Re-ACK most recent segment sucessfully recieved once more
+            if self.protocol == "sr":
+                self.onDataSr(seg, rcvBase)
             else:
-                #buffer is full  
-                segment.traceDrop(seg.seqNum, "window") # Log segment dropped cuz wasn't the expected one
-                if rcvBase>0:  #if 0, seg 0 was lost and no valid data had been delivered
-                    ackNum=rcvBase-1  #last succesively received expected segment
-                    new_ack=RDTSegment(0,segment.mask(ackNum),segment.FLAG_ACK,self.buf.freeSlots())
-                    try:
-                        self.sock.sendto(new_ack.pack(),self.channelAddr) #packs ack header and checksum and transmit to channel
-                    except OSError:
-                        return
-                    with self.buf.cv:
-                        base,nxt=self.buf.base,self.buf.next
-                    segment.traceSend(new_ack,base,nxt,self.buf.freeSlots())  
+                self.onDataGbn(seg, rcvBase)
+
+    def sendAck(self, index, flags=segment.FLAG_ACK):
+        """Acknowledge logical index `index`, advertising the free buffer space."""
+        ack = RDTSegment(ackNum=segment.mask(index), flags=flags,
+                         rcvWin=self.buf.freeSlots())
+        try:
+            self.sock.sendto(ack.pack(), self.channelAddr)
+        except OSError:
+            return  # socket closed at exit; the next recvfrom ends the thread
+        with self.buf.cv:
+            base, nxt = self.buf.base, self.buf.next
+        segment.traceSend(ack, base, nxt, ack.rcvWin)
+
+    def onDataGbn(self, seg, rcvBase):
+        """Go-Back-N: accept only rcvBase; re-acknowledge the last in-order segment otherwise."""
+        if seg.seqNum == segment.mask(rcvBase) and self.buf.putSeqNum(seg, rcvBase):
+            self.sendAck(rcvBase)
+            return
+        segment.traceDrop(seg.seqNum, "window")
+        if rcvBase > 0:  # nothing received yet, so there is nothing valid to acknowledge
+            self.sendAck(rcvBase - 1)
+
+    def onDataSr(self, seg, rcvBase):
+        """Selective Repeat: store each segment at its own index, acknowledge it
+        individually, and acknowledge again anything already received."""
+        n = self.window
+        if segment.inWindow(seg.seqNum, segment.mask(rcvBase), n):  # [rcvBase, rcvBase + N)
+            index = segment.unwrap(seg.seqNum, rcvBase)
+            if self.buf.putSeqNum(seg, index):
+                self.sendAck(index)
+            elif self.buf.get(index) is not None:  # stored already; its ACK was lost
+                segment.traceDrop(seg.seqNum, "dup")
+                self.sendAck(index)
+            else:  # in the window but past the buffer's end: flow control
+                segment.traceDrop(seg.seqNum, "window")
+                if rcvBase > 0:
+                    self.sendAck(rcvBase - 1)  # carries rcvWin, acknowledges nothing new
+            return
+
+        if segment.inWindow(seg.seqNum, segment.mask(rcvBase - n), n):  # [rcvBase - N, rcvBase)
+            index = segment.unwrap(seg.seqNum, rcvBase - n)
+            if index >= 0:
+                segment.traceDrop(seg.seqNum, "dup")
+                self.sendAck(index)  # delivered already; repeat the lost ACK
+                return
+
+        segment.traceDrop(seg.seqNum, "window")  # anything else: discard, send nothing
         
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
@@ -202,8 +218,9 @@ class Receiver:
         if (seg is None):
             return None
 
-        # Log a segment payload successfully recieved to file & return the payload
-        segment.traceDeliver(seg.seqNum, seg.length)
+        # Log a segment payload successfully received to file & return the payload
+        segment.traceDeliver(self.delivered, seg.length)
+        self.delivered += 1
         return seg.payload
 
     def waitClosed(self):

@@ -31,7 +31,7 @@ class Sender:
       buf.cv     - the buffer's Condition. Protects slots, base, next, limit,
                    closed. We only touch those through RdtBuffer methods
                    (plus getBaseNext, which just reads them).
-      self.lock  - protects deadline, rcvWin, failed, timeouts, fin.
+      self.lock  - protects deadline, seg.deadline, rcvWin, failed, timeouts, fin.
                    Never held during a socket call or putNext/getNext.
       finDone    - a threading.Event. The network thread sets it when the FIN
                    is acknowledged or the transfer fails. close() waits on it.
@@ -43,7 +43,12 @@ class Sender:
       - an ACK that moves base restarts it, or stops it if nothing is left
       - on timeout: resend everything in [base, next) and restart it
       - duplicate ACKs don't touch it
-      - the FIN uses the same deadline. close() sends it once the window is
+    Timer (SR, one timer per segment):
+      - sendSegment() arms seg.deadline after each transmission
+      - an ACK for n clears seg.deadline and marks n acked
+      - on timeout: resend only that expired segment; sendSegment() re-arms it
+    Teardown (both protocols):
+      - the FIN uses self.deadline. close() sends it once the window is
         empty, the timer resends it on expiry, and FIN|ACK stops the timer
     """
 
@@ -84,21 +89,16 @@ class Sender:
         Cancelling a timer is then an assignment. The value is config.RTO_INIT
         and it does not change; measuring the path is the bonus.
         """
-        # SR is task 5 -- raising here makes checkSetup show it as "pending"
-        if protocol != "gbn":#comment/delete these 2 lines when rdt receiver for task 5 done
-            raise NotImplementedError("sr not done yet (task 5)")
-
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
 
-        #task5
-        #self.buf=RdtBuffer(segment.checkWindow(protocol)) uncomment this line and comment out next line when rdt receiver for task5 is done
-        self.buf = RdtBuffer(config.WINDOW)  # TODO task 5: checkWindow(protocol)
+        self.window = segment.checkWindow(protocol)
+        self.buf = RdtBuffer(self.window)
 
         self.lock = threading.Lock()
-        self.deadline = None         # None = timer not running
-        self.rcvWin = config.WINDOW  # TODO task 3: read from ACKs
+        self.deadline = None         # None = timer not running (GBN & FIN)
+        self.rcvWin = self.window
         self.failed = None
         self.timeouts = 0
         self.fin = None                  # the FIN while it is unacknowledged
@@ -154,21 +154,13 @@ class Sender:
                 break
         self.nextIndex += 1
 
-        # start the timer before sending so a quick ACK can't miss it
-        with self.lock:
-            if self.deadline is None:
-                self.deadline = time.monotonic() + config.RTO_INIT
-
-        self.sendSegment(seg)
-
-        #task5
-        if self.protocol=="sr":
-            seg.deadline=time.monotonic()+config.RTO_INIT
-        else:
-            #start global deadline if not running
+        if self.protocol == "gbn":
+            # start the timer before sending so a quick ACK can't miss it
             with self.lock:
                 if self.deadline is None:
-                    self.deadline=time.monotonic()+config.RTO_INIT
+                    self.deadline = time.monotonic() + config.RTO_INIT
+
+        self.sendSegment(seg)
         return True
 
     def close(self):
@@ -204,17 +196,24 @@ class Sender:
     # ---- helpers (network thread) ----
 
     def networkLoop(self):
-        while True:
-            try:
-                data, _ = self.sock.recvfrom(65535)
-            except socket.timeout:
-                data = None
-            except OSError:
-                return  # socket closed by main(), we're done
+        try:
+            while True:
+                try:
+                    data, _ = self.sock.recvfrom(65535)
+                except socket.timeout:
+                    data = None
+                except OSError:
+                    return  # socket closed by main(), we're done
 
-            if data is not None:
-                self.handleAck(data)
-            self.checkTimer()
+                if data is not None:
+                    self.handleAck(data)
+                self.checkTimer()
+        except Exception as exc:
+            with self.lock:
+                self.failed = "network thread crashed: %r" % (exc,)
+            self.buf.close()
+            self.finDone.set()
+            raise
 
     def handleAck(self, data):
         reason = RDTSegment.validate(data)
@@ -236,7 +235,7 @@ class Sender:
             self.rcvWin = seg.rcvWin
 
         # Read rcvWin to set limit on how many segments in flight allowed
-        self.buf.setLimit(min(config.WINDOW, seg.rcvWin))
+        self.buf.setLimit(min(self.window, seg.rcvWin))
 
         segment.traceRecv(seg, base, nxt, self.currentWindow())  # state before the ACK
 
@@ -257,90 +256,79 @@ class Sender:
         if inFlight == 0 or not segment.inWindow(seg.ackNum, segment.mask(base), inFlight):
             return  # old/duplicate ACK
 
-        # cumulative ACK: mark everything from base up to ackNum
-        last = base + (seg.ackNum - segment.mask(base)) % segment.space()
-        
-        if self.protocol=="sr":
-            #mark only the single accked segments
-            ack_segment=self.buf.get(last)
-            if ack_segment is not None:
-                ack_segment.deadline = None#stop the timer for this segment
-            self.buf.markAcked(last)
-        
-        else: #gbn behavior
-            for i in range(base, last + 1):
+        acked = segment.unwrap(seg.ackNum, base)
+
+        if self.protocol == "gbn":
+            # cumulative ACK: mark everything from base up to acked
+            for i in range(base, acked + 1):
                 self.buf.markAcked(i)
+        else:
+            # individual ACK: mark only this segment and stop its timer
+            target = self.buf.get(acked)
+            self.buf.markAcked(acked)
+            if target is not None:
+                with self.lock:
+                    target.deadline = None
 
         # check outstanding() while holding self.lock, otherwise send() could
         # add a segment in between and end up with no timer running
         with self.lock:
             self.timeouts = 0
-            if self.buf.outstanding() > 0:
-                self.deadline = time.monotonic() + config.RTO_INIT
-            else:
-                self.deadline = None
+            if self.protocol == "gbn":
+                if self.buf.outstanding() > 0:
+                    self.deadline = time.monotonic() + config.RTO_INIT
+                else:
+                    self.deadline = None
 
     def checkTimer(self):
         now = time.monotonic()
-    
-        if self.protocol=="sr":
-            base,nxt=self.getBaseNext()
-            for i in range(base,nxt): #checks every segment in flight
-                seg=self.buf.get(i)
-                if seg is None or seg.deadline is None:
-                    continue
-
-                if now>=seg.deadline:#if an individual segments timer has expired , resends only that segment
-                    segment.traceTimeout(segment.mask(i),base,nxt)
-                    self.sendSegment(seg)
-                    seg.deadline = now+config.RTO_INIT #resets the timer for this segment
-
-            with self.lock: #if self.fin times out under SR , it gets retransmitted so the reciever can acknowledge it and let close() exit cleanly
-                fin=self.fin
-                if fin is not None and self.deadline is not None and now>=self.deadline:
-                    self.deadline=not+config.RTO_INIT
-                    fin_tosend=fin
-                else:
-                    fin_tosend=None
-
-            if fin_tosend is not None:
-                self.sendSegment(fin_tosend)
-
-            return
-                
-        else: #GBN behavior(single window-wide timer retransmits all [base,nxt))
-        
-            with self.lock:
-                if self.deadline is None or now < self.deadline:
-                    return
-                fin = self.fin
-                if self.buf.outstanding() == 0 and fin is None:
-                    self.deadline = None
-                    return        
-                
-                self.timeouts += 1
-                if self.timeouts > self.MAX_TIMEOUTS:
-                    self.failed = "no ACK after %d retransmissions" % self.MAX_TIMEOUTS
-                    self.deadline = None
-                else:
-                    # must reset this, otherwise it fires again on every loop
-                    self.deadline = now + config.RTO_INIT
-                failed = self.failed
-
-            if failed:
-                self.buf.close()     # wakes up send() if it's stuck in putNext
-                self.finDone.set()   # and close() if it's waiting on the FIN
-                return
-
-        # GBN: resend the whole window, then the FIN if close() has sent it
         base, nxt = self.getBaseNext()
-        segment.traceTimeout(segment.mask(base), base, nxt)
+        with self.lock:
+            if self.failed:
+                return
+            fired = self.firedTimers(now, base, nxt)
+            if not fired:
+                return
+            self.timeouts += len(fired)
+            if self.timeouts > self.MAX_TIMEOUTS:
+                self.failed = "no ACK after %d timeouts" % self.MAX_TIMEOUTS
+            failed = self.failed
+
+        if failed:
+            self.buf.close()     # wakes up send() if it's stuck in putNext
+            self.finDone.set()   # and close() if it's waiting on the FIN
+            return
+
+        for seq, segs in fired:
+            segment.traceTimeout(seq, base, nxt)
+            for seg in segs:
+                if seg is not None:
+                    self.sendSegment(seg)
+
+    def firedTimers(self, now, base, nxt):
+        """Hold self.lock. Return (TIMEOUT seq, segments to resend) per expired timer."""
+        if self.fin is not None:  # teardown: only the FIN is in flight, on self.deadline
+            if self.deadline is None or now < self.deadline:
+                return []
+            self.deadline = now + config.RTO_INIT
+            return [(self.fin.seqNum, [self.fin])]
+
+        if self.protocol == "gbn":  # one timer for the window: resend all of [base, next)
+            if self.deadline is None or now < self.deadline:
+                return []
+            if base == nxt:
+                self.deadline = None
+                return []
+            self.deadline = now + config.RTO_INIT
+            return [(segment.mask(base), [self.buf.get(i) for i in range(base, nxt)])]
+
+        # Selective Repeat: resend each expired segment and nothing else
+        fired = []
         for i in range(base, nxt):
             seg = self.buf.get(i)
-            if seg is not None:
-                self.sendSegment(seg)
-        if fin is not None:
-            self.sendSegment(fin)
+            if seg is not None and not seg.acked and seg.deadline is not None and now >= seg.deadline:
+                fired.append((seg.seqNum, [seg]))  # sendSegment re-arms it
+        return fired
 
     def sendSegment(self, seg):
         # don't call this while holding self.lock (currentWindow takes it)
@@ -350,6 +338,10 @@ class Sender:
         except OSError:
             return  # socket already closed
         segment.traceSend(seg, base, nxt, self.currentWindow())
+        if self.protocol == "sr" and not seg.isFin:
+            with self.lock:
+                if not seg.acked:
+                    seg.deadline = time.monotonic() + config.RTO_INIT
 
     def getBaseNext(self):
         # read both under the buffer's lock so they match each other
@@ -359,7 +351,7 @@ class Sender:
     def currentWindow(self):
         # window we're actually using (for the trace); rcvWin matters from task 3
         with self.lock:
-            return min(config.WINDOW, self.rcvWin)
+            return min(self.window, self.rcvWin)
 
     @staticmethod
     def seqForTrace(data):
