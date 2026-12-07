@@ -32,7 +32,7 @@ class Sender:
                    closed. We only touch those through RdtBuffer methods
                    (plus getBaseNext, which just reads them).
       self.lock  - protects deadline, rcvWin, failed, timeouts, fin.
-                   Never held during a socket call or putNext/getNext.
+                   Never held during a socket call or putNext/handlet.
       finDone    - a threading.Event. The network thread sets it when the FIN
                    is acknowledged or the transfer fails. close() waits on it.
       nextIndex  - only used by the app thread, so no lock needed.
@@ -84,21 +84,17 @@ class Sender:
         Cancelling a timer is then an assignment. The value is config.RTO_INIT
         and it does not change; measuring the path is the bonus.
         """
-        # SR is task 5 -- raising here makes checkSetup show it as "pending"
-        if protocol != "gbn":#comment/delete these 2 lines when rdt receiver for task 5 done
-            raise NotImplementedError("sr not done yet (task 5)")
-
+    
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
 
         #task5
-        #self.buf=RdtBuffer(segment.checkWindow(protocol)) uncomment this line and comment out next line when rdt receiver for task5 is done
-        self.buf = RdtBuffer(config.WINDOW)  # TODO task 5: checkWindow(protocol)
+        self.buf=RdtBuffer(segment.checkWindow(protocol)) 
 
         self.lock = threading.Lock()
         self.deadline = None         # None = timer not running
-        self.rcvWin = config.WINDOW  # TODO task 3: read from ACKs
+        self.rcvWin = config.WINDOW
         self.failed = None
         self.timeouts = 0
         self.fin = None                  # the FIN while it is unacknowledged
@@ -154,21 +150,17 @@ class Sender:
                 break
         self.nextIndex += 1
 
+        #start global deadline if not running
         # start the timer before sending so a quick ACK can't miss it
         with self.lock:
             if self.deadline is None:
                 self.deadline = time.monotonic() + config.RTO_INIT
 
-        self.sendSegment(seg)
-
-        #task5
+        # add a deadline to the segment
         if self.protocol=="sr":
             seg.deadline=time.monotonic()+config.RTO_INIT
-        else:
-            #start global deadline if not running
-            with self.lock:
-                if self.deadline is None:
-                    self.deadline=time.monotonic()+config.RTO_INIT
+
+        self.sendSegment(seg)
         return True
 
     def close(self):
@@ -285,23 +277,33 @@ class Sender:
     
         if self.protocol=="sr":
             base,nxt=self.getBaseNext()
+            expired = False
             for i in range(base,nxt): #checks every segment in flight
                 seg=self.buf.get(i)
                 if seg is None or seg.deadline is None:
                     continue
 
-                if now>=seg.deadline:#if an individual segments timer has expired , resends only that segment
+                if now >= seg.deadline:#if an individual segments timer has expired , resends only that segment
+                    expired = True
                     segment.traceTimeout(segment.mask(i),base,nxt)
                     self.sendSegment(seg)
-                    seg.deadline = now+config.RTO_INIT #resets the timer for this segment
+                    seg.deadline = now + config.RTO_INIT #resets the timer for this segment
 
+            fin_tosend = None
             with self.lock: #if self.fin times out under SR , it gets retransmitted so the reciever can acknowledge it and let close() exit cleanly
-                fin=self.fin
-                if fin is not None and self.deadline is not None and now>=self.deadline:
-                    self.deadline=not+config.RTO_INIT
-                    fin_tosend=fin
-                else:
-                    fin_tosend=None
+                fin = self.fin
+                fin_expired = fin is not None and self.deadline is not None and now>=self.deadline
+                if fin_expired:
+                    self.deadline = now + config.RTO_INIT
+                    fin_tosend = fin
+                if fin_expired or expired: # increment num of total timeouts and check if we hit the MAX num of timeouts
+                    self.timeouts += 1
+                    if self.timeouts > self.MAX_TIMEOUTS:
+                        self.failed = "no ACK after %d retransmissions" % self.MAX_TIMEOUTS
+                if self.failed: # If haven't gotten an ACK after really long -> end the server
+                    self.buf.close()
+                    self.finDone.set()
+                    return                        
 
             if fin_tosend is not None:
                 self.sendSegment(fin_tosend)
